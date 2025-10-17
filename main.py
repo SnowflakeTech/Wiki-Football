@@ -1,117 +1,293 @@
-import mwxml
-import mwparserfromhell
-import gzip
-import bz2
-import re
-import os
-from tqdm import tqdm
-from concurrent.futures import ProcessPoolExecutor, as_completed
+#!/usr/bin/env python
+# coding: utf-8
+
+# In[25]:
 
 
-# ==== Hàm làm sạch từng bài ====
-def clean_wikitext(raw_text: str) -> str:
-    """Làm sạch wikitext: xóa template, link, html, ref, format."""
-    if not raw_text:
-        return ""
-    try:
-        wikicode = mwparserfromhell.parse(raw_text)
-    except Exception:
-        return ""  # bỏ qua bài lỗi cú pháp
-    for template in wikicode.filter_templates():
-        wikicode.remove(template)
-    text = str(wikicode)
-    text = re.sub(r"<ref[^>]*>.*?</ref>", "", text, flags=re.DOTALL)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = re.sub(r"\[\[([^|\]]*\|)?([^\]]+)\]\]", r"\2", text)
-    text = re.sub(r"'{2,}", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+import requests
+import csv
+import time
+import pandas as pd
+import networkx as nx
+import matplotlib.pyplot as plt
 
 
-# ==== Hàm xử lý batch con trong tiến trình phụ ====
-def process_batch(batch):
-    """Nhận danh sách (title, text) → trả về list (title, cleaned_text)"""
-    result = []
-    for title, text in batch:
-        cleaned = clean_wikitext(text)
-        if len(cleaned) >= 200:  # bỏ bài ngắn
-            result.append((title, cleaned))
-    return result
+# In[6]:
 
 
-# ==== Hàm chính: đọc dump và chạy song song ====
-def stream_clean_wikidump_parallel(
-    input_bz2_path: str,
-    output_gz_path: str,
-    batch_size: int = 500,
-    max_workers: int | None = None,
-    limit: int | None = None,
-):
+API = "https://vi.wikipedia.org/w/api.php"
+HEADERS = {
+    "User-Agent": "WikiDFS/1.0 (academic use; contact: your_email@example.com)"
+}
+
+
+# In[7]:
+
+
+def fetch_links(title: str, max_links=None):
     """
-    Đọc dump theo luồng → chia batch → xử lý song song bằng ProcessPoolExecutor
-    Viết ra file nén .gz từng phần để tiết kiệm RAM.
+    Lấy các liên kết nội bộ (namespace 0) từ một bài viết Wikipedia.
     """
-    # ✅ FIX: mở đúng cách bằng bz2 để giải nén theo luồng
-    with bz2.open(input_bz2_path, "rb") as f:
-        dump = mwxml.Dump.from_file(f)
+    links = []
+    cont = {}
+    while True:
+        params = {
+            "action": "query",
+            "format": "json",
+            "prop": "links",
+            "titles": title,
+            "plnamespace": 0,
+            "pllimit": "max",
+        }
+        params.update(cont)
 
-        batch = []
-        total_written = 0
+        r = requests.get(API, params=params, headers=HEADERS, timeout=30)
+        r.raise_for_status()
+        data = r.json()
 
-        with gzip.open(output_gz_path, "wt", encoding="utf-8") as out, \
-             ProcessPoolExecutor(max_workers=max_workers) as executor:
+        pages = data.get("query", {}).get("pages", {})
+        for _, page in pages.items():
+            pls = page.get("links", [])
+            for l in pls:
+                t = l.get("title")
+                if t:
+                    links.append(t)
 
-            futures = []
-            pbar = tqdm(desc="Đang xử lý Wikipedia dump...", unit="bài")
+        if max_links and len(links) >= max_links:
+            links = links[:max_links]
+            break
 
-            for page in dump:
-                if page.namespace != 0:
-                    continue  # bỏ trang thảo luận, media, user,...
-
-                for rev in page:
-                    text = rev.text or ""
-                    batch.append((page.title, text))
-                    break  # chỉ lấy revision mới nhất
-
-                if len(batch) >= batch_size:
-                    futures.append(executor.submit(process_batch, batch))
-                    batch = []
-
-                # Giới hạn test
-                if limit and total_written >= limit:
-                    break
-
-                # Thu hồi kết quả khi quá nhiều future đang chờ
-                while len(futures) > max_workers * 2:
-                    done, futures = futures[:1], futures[1:]
-                    for f in done:
-                        for title, cleaned in f.result():
-                            out.write(f"{title}\t{cleaned}\n")
-                            total_written += 1
-                            pbar.update(1)
-
-            # xử lý batch cuối cùng
-            if batch:
-                futures.append(executor.submit(process_batch, batch))
-
-            # ghi nốt kết quả còn lại
-            for f in as_completed(futures):
-                for title, cleaned in f.result():
-                    out.write(f"{title}\t{cleaned}\n")
-                    total_written += 1
-                    pbar.update(1)
-
-            pbar.close()
-
-    print(f"✅ Hoàn tất: {total_written:,} bài. Lưu tại: {output_gz_path}")
+        if "continue" in data:
+            cont = data["continue"]
+            time.sleep(0.1)
+        else:
+            break
+    return links
 
 
-# ==== Ví dụ chạy ====
-if __name__ == "__main__":
-    stream_clean_wikidump_parallel(
-        input_bz2_path="viwiki-20251001-pages-articles-multistream.xml.bz2",
-        output_gz_path="viwiki_cleaned_parallel.tsv.gz",
-        batch_size=1000,     # tăng nếu RAM đủ (1000–2000 bài/lần)
-        max_workers=max(1, os.cpu_count() - 1),  # tránh crash nếu chỉ có 1 CPU
-        limit=None           # hoặc đặt ví dụ 20000 để test nhanh
-    )
+# In[8]:
+
+
+# 🔍 Truy cập node Cristiano Ronaldo và lấy danh sách liên kết
+title = "Cristiano Ronaldo"
+
+print(f"Đang lấy liên kết từ trang: {title}")
+links = fetch_links(title)
+
+print(f"Tổng số liên kết nội bộ tìm thấy: {len(links)}\n")
+for i, link in enumerate(links[:20], 1):
+    print(f"{i:>3}. {link}")
+
+
+# In[9]:
+
+
+# 💾 Lưu danh sách liên kết ra CSV
+csv_path = "ronaldo_links.csv"
+with open(csv_path, "w", newline="", encoding="utf-8") as f:
+    writer = csv.writer(f)
+    writer.writerow(["src_title", "dst_title"])
+    for link in links:
+        writer.writerow([title, link])
+
+print(f"✅ Đã lưu file: {csv_path}")
+
+
+# In[10]:
+
+
+def get_page_info(title):
+    params = {
+        "action": "query",
+        "format": "json",
+        "titles": title,
+        "prop": "info",
+        "inprop": "url|displaytitle"
+    }
+    r = requests.get(API, params=params, headers=HEADERS, timeout=20)
+    data = r.json().get("query", {}).get("pages", {})
+    for _, page in data.items():
+        return {
+            "title": page.get("title"),
+            "pageid": page.get("pageid"),
+            "fullurl": page.get("fullurl"),
+        }
+    return None
+
+
+# In[11]:
+
+
+with open("seed_players.txt", encoding="utf-8") as f:
+    seed_titles = [line.strip() for line in f if line.strip()]
+
+infos = []
+for title in seed_titles:
+    info = get_page_info(title)
+    if info:
+        infos.append(info)
+
+df = pd.DataFrame(infos)
+df.to_csv("seed_nodes_info.csv", index=False, encoding="utf-8")
+print("✅ Đã lưu danh sách ban đầu: seed_nodes_info.csv")
+df
+
+
+# In[14]:
+
+
+def fetch_links(title):
+    params = {
+        "action": "query",
+        "format": "json",
+        "prop": "links",
+        "titles": title,
+        "plnamespace": 0,
+        "pllimit": "max",
+    }
+    r = requests.get(API, params=params, headers=HEADERS, timeout=30)
+    data = r.json().get("query", {}).get("pages", {})
+    for _, page in data.items():
+        return [l["title"] for l in page.get("links", []) if "title" in l]
+    return []
+
+# Ví dụ: lấy liên kết của Cristiano Ronaldo
+ronaldo_links = fetch_links("Cristiano Ronaldo")
+print(f"Số liên kết từ Ronaldo: {len(ronaldo_links)}")
+print("10 liên kết đầu tiên:", ronaldo_links[:10])
+
+
+# In[15]:
+
+
+PREMIER_RULES = [
+    "Premier League",
+    "Ngoại hạng Anh",
+    "Manchester",
+    "Liverpool",
+    "Arsenal",
+    "Chelsea",
+    "Tottenham",
+    "Newcastle",
+    "Aston Villa",
+    "West Ham",
+    "Brighton",
+    "Crystal Palace",
+    "Nottingham Forest",
+    "Fulham",
+    "Wolverhampton",
+    "Everton",
+    "Brentford",
+    "Bournemouth",
+    "Luton Town",
+    "Burnley",
+    "Sheffield United",
+]
+
+
+# In[16]:
+
+
+def fetch_links(title):
+    """Lấy danh sách liên kết nội bộ từ 1 bài."""
+    links, cont = [], {}
+    while True:
+        params = {
+            "action": "query",
+            "format": "json",
+            "prop": "links",
+            "titles": title,
+            "plnamespace": 0,
+            "pllimit": "max",
+        }
+        params.update(cont)
+        r = requests.get(API, params=params, headers=HEADERS, timeout=30)
+        r.raise_for_status()
+        data = r.json()
+        pages = data.get("query", {}).get("pages", {})
+        for _, page in pages.items():
+            for l in page.get("links", []):
+                t = l.get("title")
+                if t:
+                    links.append(t)
+        if "continue" in data:
+            cont = data["continue"]
+            time.sleep(0.1)
+        else:
+            break
+    return links
+
+
+# In[17]:
+
+
+def is_premier_related(title: str) -> bool:
+    """Giữ lại các trang có tiêu đề chứa từ khóa Premier League / CLB / cầu thủ Anh."""
+    lower = title.lower()
+    for kw in PREMIER_RULES:
+        if kw.lower() in lower:
+            return True
+    return False
+
+
+# In[19]:
+
+
+def expand_premier_league(seed_titles, max_new=100):
+    """Mở rộng seed trong phạm vi Premier League."""
+    new_nodes = set()
+    for seed in seed_titles:
+        try:
+            links = fetch_links(seed)
+        except Exception as e:
+            print(f"[WARN] Lỗi khi lấy liên kết {seed}: {e}")
+            continue
+
+        related = [l for l in links if is_premier_related(l)]
+        new_nodes.update(related)
+        print(f"✅ {seed}: thêm {len(related)} node, tổng tích lũy {len(new_nodes)}")
+
+        if len(new_nodes) >= max_new:
+            break
+    return list(new_nodes)[:max_new]
+
+
+# In[20]:
+
+
+seed_titles = [
+"Premier League",
+"Manchester United F.C.",
+"Manchester City F.C.",
+"Liverpool F.C.",
+"Arsenal F.C.",
+"Chelsea F.C.",
+"Tottenham Hotspur F.C."
+]
+
+
+# In[21]:
+
+
+expanded = expand_premier_league(seed_titles, max_new=150)
+print(f"\nTổng số node mở rộng: {len(expanded)}")
+
+
+# In[28]:
+
+
+print("\n=== 🔍 Danh sách mở rộng Premier League (20 đầu tiên) ===")
+for i, t in enumerate(expanded[:20], 1):
+    print(f"{i:>3}. {t}")
+
+pd.DataFrame({"expanded_title": expanded}).to_csv(
+    "expanded_premier_league.csv", index=False, encoding="utf-8"
+)
+print("\n📁 Đã lưu expanded_premier_league.csv với tổng:", len(expanded))
+
+
+# In[ ]:
+
+
+
+
