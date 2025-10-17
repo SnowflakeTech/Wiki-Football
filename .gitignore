@@ -1,0 +1,23 @@
+# === Python cache & IDE ===
+__pycache__/
+*.pyc
+*.pyo
+.vscode/
+
+# === Dataset / Dump files ===
+*.xml
+*.bz2
+*.gz
+*.tsv
+*.csv
+
+# === Logs & temp ===
+logs/
+*.log
+tmp/
+*.tmp
+
+# === Virtual env ===
+.env
+.venv/
+venv/
